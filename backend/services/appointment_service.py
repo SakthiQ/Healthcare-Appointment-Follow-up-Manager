@@ -101,8 +101,9 @@ class AppointmentService:
                 # instead of ending up with neither a hold nor an appointment.
                 hold_repository.deactivate_no_commit(db, hold)
 
-                # Create confirmed appointment (commits hold release + insert)
-                appt = appointment_repository.create(
+                # Create the confirmed appointment and its notification jobs, then commit
+                # the hold release, the insert and the jobs together.
+                appt = appointment_repository.create_no_commit(
                     db=db,
                     patient_id=patient_id,
                     doctor_user_id=doctor.user_id,
@@ -112,8 +113,9 @@ class AppointmentService:
                     status=AppointmentStatus.CONFIRMED,
                     notes=req.notes,
                 )
+                self._stage_booking_notifications(db, appt)
+                appointment_repository.commit_booking(db, appt)
             response = AppointmentResponse.model_validate(appt)
-            self._safe_queue_booking_notifications(db, appt)
             self._safe_sync_calendar(db, appt, "created")
             return response
 
@@ -155,7 +157,7 @@ class AppointmentService:
             if overlapping:
                 raise ConflictError("Slot is already booked.")
 
-            appt = appointment_repository.create(
+            appt = appointment_repository.create_no_commit(
                 db=db,
                 patient_id=patient_id,
                 doctor_user_id=doctor.user_id,
@@ -165,28 +167,37 @@ class AppointmentService:
                 status=AppointmentStatus.CONFIRMED,
                 notes=req.notes,
             )
+            self._stage_booking_notifications(db, appt)
+            appointment_repository.commit_booking(db, appt)
         response = AppointmentResponse.model_validate(appt)
-        self._safe_queue_booking_notifications(db, appt)
         self._safe_sync_calendar(db, appt, "created")
         return response
 
-    def _safe_queue_booking_notifications(self, db: Session, appt: Appointment) -> None:
-        """Queue BOOKING_CONFIRMATION for patient+doctor and an
-        APPOINTMENT_REMINDER for both. The appointment is already committed
-        at this point — any failure here is logged and swallowed so it can
-        never turn a successful booking into a failed request (requirement:
-        appointment success must not depend on email/notification success)."""
+    def _stage_booking_notifications(self, db: Session, appt: Appointment) -> None:
+        """Write BOOKING_CONFIRMATION and APPOINTMENT_REMINDER jobs for patient and doctor in
+        the booking's own transaction, so the caller's commit persists the appointment and
+        its jobs together. A crash can then never leave a booking nobody is told about: the
+        jobs table is the outbox, and NotificationWorker delivers from it.
+
+        The jobs go in a SAVEPOINT. If writing them fails, only the savepoint is rolled back
+        and the booking still commits without them, because appointment success must not
+        depend on notifications."""
+        appointment_id = appt.id
+        payload = {"appointment_id": appointment_id, "start_time": appt.start_time.isoformat()}
         try:
-            payload = {"appointment_id": appt.id, "start_time": appt.start_time.isoformat()}
-            for recipient_id in (appt.patient_id, appt.doctor_id):
-                notification_service.queue_notification(
-                    db, appointment_id=appt.id, recipient_id=recipient_id,
-                    notification_type=NotificationType.BOOKING_CONFIRMATION,
-                    payload=payload,
-                )
-            reminder_service.schedule_appointment_reminder(db, appt)
+            with db.begin_nested():
+                for recipient_id in (appt.patient_id, appt.doctor_id):
+                    notification_service.queue_notification_no_commit(
+                        db, appointment_id=appointment_id, recipient_id=recipient_id,
+                        notification_type=NotificationType.BOOKING_CONFIRMATION,
+                        payload=payload,
+                    )
+                reminder_service.schedule_appointment_reminder_no_commit(db, appt)
         except Exception:
-            _abandon_failed_side_effect(db, appt, "queue booking notifications")
+            logger.exception(
+                "Failed to queue booking notifications for appointment %s; booking it without them",
+                appointment_id,
+            )
 
     def _safe_sync_calendar(self, db: Session, appt: Appointment, operation: str) -> None:
         """Arm calendar work for an already-committed appointment. Runs strictly

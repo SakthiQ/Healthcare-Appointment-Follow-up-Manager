@@ -58,29 +58,55 @@ class AppointmentRepository:
         status: AppointmentStatus = AppointmentStatus.CONFIRMED,
         notes: Optional[str] = None,
     ) -> Appointment:
-        start_time = ensure_utc(start_time)
-        end_time = ensure_utc(end_time)
+        appointment = self.create_no_commit(
+            db, patient_id, doctor_user_id, doctor_profile_id, start_time, end_time, status, notes
+        )
+        return self.commit_booking(db, appointment)
 
+    def create_no_commit(
+        self,
+        db: Session,
+        patient_id: str,
+        doctor_user_id: str,
+        doctor_profile_id: str,
+        start_time: datetime,
+        end_time: datetime,
+        status: AppointmentStatus = AppointmentStatus.CONFIRMED,
+        notes: Optional[str] = None,
+    ) -> Appointment:
+        """Like create but only flushes, so the booking's notification jobs can be written in the
+        same transaction and committed with it by commit_booking."""
         appointment = Appointment(
             patient_id=patient_id,
             doctor_id=doctor_user_id,
             doctor_profile_id=doctor_profile_id,
-            start_time=start_time,
-            end_time=end_time,
+            start_time=ensure_utc(start_time),
+            end_time=ensure_utc(end_time),
             status=status,
             notes=notes,
         )
         db.add(appointment)
-        try:
-            db.commit()
-        except IntegrityError:
-            # DB-level unique constraint (uq_doctor_profile_start_time_active)
-            # is the final authority against double-booking; translate a
-            # constraint violation into a domain conflict instead of a 500.
-            db.rollback()
-            raise ConflictError("Slot is already booked.")
+        # The insert reaches the database here, so a double booking is rejected now, before
+        # anything else is written in this transaction.
+        self._translate_double_booking(db, db.flush)
+        return appointment
+
+    def commit_booking(self, db: Session, appointment: Appointment) -> Appointment:
+        """Commit a booking staged by create_no_commit, with everything written alongside it."""
+        self._translate_double_booking(db, db.commit)
         db.refresh(appointment)
         return appointment
+
+    @staticmethod
+    def _translate_double_booking(db: Session, write) -> None:
+        try:
+            write()
+        except IntegrityError:
+            # DB-level constraints (uq_doctor_profile_start_time_active, and the no-overlap
+            # guard) are the final authority against double-booking; translate a
+            # violation into a domain conflict instead of a 500.
+            db.rollback()
+            raise ConflictError("Slot is already booked.")
 
     def cancel(self, db: Session, appointment: Appointment, reason: Optional[str] = None) -> Appointment:
         """Mark CANCELLED and record why, in one commit."""

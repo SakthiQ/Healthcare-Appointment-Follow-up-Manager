@@ -22,10 +22,19 @@ class ReminderService:
         APPOINTMENT_REMINDER_LEAD_TIME before the appointment start time.
         If that time has already passed (short-notice booking), the job is
         simply due immediately once queued."""
+        self._queue_appointment_reminders(db, appointment, notification_service.queue_notification)
+
+    def schedule_appointment_reminder_no_commit(self, db: Session, appointment: Appointment) -> None:
+        """Like schedule_appointment_reminder but only flushes, for a booking that commits its
+        appointment and notification jobs in one transaction."""
+        self._queue_appointment_reminders(db, appointment, notification_service.queue_notification_no_commit)
+
+    @staticmethod
+    def _queue_appointment_reminders(db: Session, appointment: Appointment, queue) -> None:
         scheduled_for = appointment.start_time - APPOINTMENT_REMINDER_LEAD_TIME
         payload = {"appointment_id": appointment.id, "start_time": appointment.start_time.isoformat()}
         for recipient_id in (appointment.patient_id, appointment.doctor_id):
-            notification_service.queue_notification(
+            queue(
                 db,
                 appointment_id=appointment.id,
                 recipient_id=recipient_id,
