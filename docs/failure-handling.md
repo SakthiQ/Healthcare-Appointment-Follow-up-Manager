@@ -9,7 +9,7 @@ place all three are compared side by side; each has a deeper per-subsystem write
 `test_e2e_no_external_service_required_for_appointment_integrity`, which runs a full
 book → reschedule → cancel lifecycle with all three providers failing at once.
 `test_failure_recovery.py` covers database errors in the post-commit step and in the
-workers.
+workers, and a process crash on either side of the booking commit.
 
 ## The shared pattern
 
@@ -43,6 +43,39 @@ The post-commit step's `except` rolls the session back and the response is built
 that step runs, so even a database error there (the session is otherwise unusable until
 rollback) leaves the request successful. The cost is that the notifications or calendar
 rows that step would have queued are lost, with only a log entry; nothing re-creates them.
+
+### Booking notifications: written in the booking's transaction
+
+Booking (direct and from a hold) is the exception to the post-commit step for notification
+jobs. The two `BOOKING_CONFIRMATION` and two `APPOINTMENT_REMINDER` jobs are inserted in the
+same transaction as the appointment, inside a SAVEPOINT, and committed with it
+(`AppointmentService._stage_booking_notifications`). `notification_jobs` is the outbox:
+
+```
+BEGIN
+  lock doctor row · check overlap · INSERT appointment (flush: constraints fire here)
+  SAVEPOINT
+    INSERT 4 notification_jobs (PENDING)
+  RELEASE SAVEPOINT        ← on any error: ROLLBACK TO SAVEPOINT, log, carry on
+COMMIT                     ← appointment and its jobs become visible together
+      │
+      ▼  NotificationWorker claims (SKIP LOCKED), sends, requeues stale claims
+```
+
+| Crash point | Before | Now |
+|---|---|---|
+| Before COMMIT | nothing persisted | nothing persisted |
+| Between the appointment commit and the job inserts | booking kept, **no confirmation or reminder, ever** | not possible: there is one commit |
+| After COMMIT | — | booking and all 4 jobs persisted; the worker sends them after restart |
+| Job insert fails (DB error) | booking kept, jobs lost, logged | same: only the savepoint rolls back, so the booking still succeeds |
+
+The provider is still never called inside the transaction, so a slow or failing email
+service cannot hold the doctor-row lock. Delivery stays at-least-once: a worker that dies
+after the provider accepted an email but before marking the job `SENT` sends it again.
+Calendar arming, reschedule and cancellation notifications still use the post-commit step.
+Tests: `test_crash_before_booking_commits_leaves_neither_appointment_nor_jobs`,
+`test_crash_right_after_booking_commits_keeps_its_notifications_for_the_worker`,
+`test_booking_succeeds_when_queueing_notifications_hits_a_database_error`.
 
 ## Per-provider comparison
 

@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
 from app.database import Base, get_db
@@ -102,6 +102,18 @@ def _break_job_queueing(monkeypatch):
 
     monkeypatch.setattr(notification_repository, "create_job", broken_create_job)
 
+    # Booking writes its jobs in its own transaction (see the next section), through the
+    # flush-only variant: break that the same way, with the same CHECK violation.
+    def broken_create_job_no_commit(db, appointment_id, recipient_id, notification_type, payload=None,
+                                    scheduled_for=None, recipient_email=None):
+        db.add(NotificationJob(
+            appointment_id=appointment_id, recipient_id=None,
+            notification_type=notification_type, status=NotificationStatus.PENDING,
+        ))
+        db.flush()
+
+    monkeypatch.setattr(notification_repository, "create_job_no_commit", broken_create_job_no_commit)
+
 
 # ---------------------------------------------------------------------------
 # A failed post-commit step must not fail a request whose change committed
@@ -117,8 +129,121 @@ def test_booking_succeeds_when_queueing_notifications_hits_a_database_error(api,
     assert r.json()["status"] == "CONFIRMED"
     db = sessions()
     assert db.get(Appointment, r.json()["id"]).status == AppointmentStatus.CONFIRMED
+    # Only the jobs' savepoint was rolled back: none of them, not a partial set.
+    assert db.query(NotificationJob).filter_by(appointment_id=r.json()["id"]).count() == 0
     # The notification failure must not take the separate calendar step down with it.
     assert db.query(CalendarEvent).filter_by(appointment_id=r.json()["id"]).count() == 2
+    db.close()
+
+
+# ---------------------------------------------------------------------------
+# A booking and its notification jobs commit together
+# ---------------------------------------------------------------------------
+
+class _ProcessDied(Exception):
+    """Stands in for the API process being killed: nothing after the point it is raised runs."""
+
+
+def _arm_crash(monkeypatch, *, before_commit: bool):
+    """Kill the request at the commit that first writes an appointment: just before it
+    (before_commit=True) or just after it. Session.commit flushes through Session.flush, so
+    marking the session there sees the appointment whether the caller flushed it first or not."""
+    real_flush, real_commit = Session.flush, Session.commit
+    fired = []
+
+    def flush(self, objects=None):
+        if any(isinstance(obj, Appointment) for obj in self.new):
+            self.info["wrote_appointment"] = True
+        real_flush(self, objects)
+
+    def commit(self):
+        pending_appointment = any(isinstance(obj, Appointment) for obj in self.new)
+        if before_commit and (pending_appointment or self.info.get("wrote_appointment")):
+            fired.append("before commit")
+            raise _ProcessDied()
+        real_commit(self)
+        if not before_commit and self.info.pop("wrote_appointment", False):
+            fired.append("after commit")
+            raise _ProcessDied()
+
+    monkeypatch.setattr(Session, "flush", flush)
+    monkeypatch.setattr(Session, "commit", commit)
+    return fired
+
+
+def _post_through_crash(api, body, headers, fired):
+    """Nothing after the crash point may run. The error middleware may turn the exception
+    into a 500 rather than re-raising it, so check the trap fired instead of relying on either."""
+    try:
+        api.post("/api/v1/appointments", json=body, headers=headers)
+    except _ProcessDied:
+        pass
+    assert fired, "the booking never reached a commit that wrote an appointment"
+
+
+def _booking_body(api, doctor, patient, via_hold):
+    if not via_hold:
+        return {"doctor_id": doctor["id"], **_slot()}
+    hold = api.post("/api/v1/slots/holds", json={"doctor_id": doctor["id"], **_slot()}, headers=patient)
+    assert hold.status_code == 201, hold.text
+    return {"doctor_id": doctor["id"], "hold_id": hold.json()["id"]}
+
+
+def _booking_jobs_by_type(db):
+    """Job counts per type for appointment jobs (registration queues its own EMAIL_VERIFICATION jobs)."""
+    counts = {}
+    for job in db.query(NotificationJob).filter(NotificationJob.appointment_id.isnot(None)):
+        counts[job.notification_type] = counts.get(job.notification_type, 0) + 1
+    return counts
+
+
+@pytest.mark.parametrize("via_hold", [False, True], ids=["direct", "hold"])
+def test_crash_before_booking_commits_leaves_neither_appointment_nor_jobs(api, sessions, monkeypatch, via_hold):
+    doctor, patient, _ = _clinic(api)
+    body = _booking_body(api, doctor, patient, via_hold)
+    fired = _arm_crash(monkeypatch, before_commit=True)
+
+    _post_through_crash(api, body, patient, fired)
+
+    monkeypatch.undo()
+    db = sessions()
+    assert db.query(Appointment).count() == 0
+    assert db.query(NotificationJob).filter(NotificationJob.appointment_id.isnot(None)).count() == 0
+    db.close()
+
+
+@pytest.mark.parametrize("via_hold", [False, True], ids=["direct", "hold"])
+def test_crash_right_after_booking_commits_keeps_its_notifications_for_the_worker(
+    api, sessions, monkeypatch, via_hold
+):
+    doctor, patient, _ = _clinic(api)
+    body = _booking_body(api, doctor, patient, via_hold)
+    fired = _arm_crash(monkeypatch, before_commit=False)
+
+    _post_through_crash(api, body, patient, fired)
+
+    # "Restart": a new process with a fresh session finds the booking and every job it queued.
+    monkeypatch.undo()
+    db = sessions()
+    appt = db.query(Appointment).one()
+    assert appt.status == AppointmentStatus.CONFIRMED
+    assert _booking_jobs_by_type(db) == {
+        NotificationType.BOOKING_CONFIRMATION: 2,
+        NotificationType.APPOINTMENT_REMINDER: 2,
+    }
+    assert {j.recipient_id for j in db.query(NotificationJob).filter_by(
+        notification_type=NotificationType.BOOKING_CONFIRMATION)} == {appt.patient_id, appt.doctor_id}
+
+    # The worker sends both confirmations; the reminders are not due yet. (It also drains
+    # the registration emails, so check the jobs rather than the batch totals.)
+    NotificationWorker().run_once(db)
+    assert NotificationWorker().run_once(db)["sent"] == 0
+    db.expire_all()
+    statuses = {(j.notification_type, j.status) for j in db.query(NotificationJob).filter_by(appointment_id=appt.id)}
+    assert statuses == {
+        (NotificationType.BOOKING_CONFIRMATION, NotificationStatus.SENT),
+        (NotificationType.APPOINTMENT_REMINDER, NotificationStatus.PENDING),
+    }
     db.close()
 
 
